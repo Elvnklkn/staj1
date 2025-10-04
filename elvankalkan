@@ -1,0 +1,681 @@
+
+from __future__ import annotations
+from dataclasses import dataclass
+import numpy as np
+import matplotlib.pyplot as plt
+from typing import List, Tuple, Dict, Any
+import os
+import csv
+from copy import deepcopy
+
+# =============================
+# 🔹 Elektriksel Model (ECM)
+# =============================
+@dataclass
+class BatteryECM:
+    Qn_Ah: float       
+    soc: float         
+    params: Dict[str, Any]
+    V1: float = 0.0   
+
+    def __post_init__(self):
+        g = self.params["grid"]
+        self.soc_grid = np.array(g["soc"], dtype=float)
+        self.temp_grid = np.array(g["temp_C"], dtype=float)
+        m = self.params["maps"]
+        self.ocv_map = np.array(m["ocv_V"], dtype=float)     
+        self.r0_map  = np.array(m["r0_Ohm"], dtype=float)    
+
+    def _find_span(self, x: float, grid: np.ndarray) -> int:
+        i = int(np.searchsorted(grid, x, side="right")) - 1
+        return int(np.clip(i, 0, len(grid) - 2))
+
+    def bilinear(self, soc: float, T_C: float, Z: np.ndarray) -> float:
+        
+        soc = np.clip(soc, self.soc_grid[0], self.soc_grid[-1])
+        T_C = np.clip(T_C, self.temp_grid[0], self.temp_grid[-1])
+        i = self._find_span(soc, self.soc_grid)
+        j = self._find_span(T_C, self.temp_grid)
+        x0, x1 = self.soc_grid[i], self.soc_grid[i+1]
+        y0, y1 = self.temp_grid[j], self.temp_grid[j+1]
+        tx = 0.0 if x1 == x0 else (soc - x0) / (x1 - x0)
+        ty = 0.0 if y1 == y0 else (T_C - y0) / (y1 - y0)
+        z00, z10 = Z[j, i], Z[j, i+1]
+        z01, z11 = Z[j+1, i], Z[j+1, i+1]
+        return (z00*(1-tx) + z10*tx)*(1-ty) + (z01*(1-tx) + z11*tx)*ty
+    
+
+    def ocv(self, soc: float, T: float) -> float:
+        return self.bilinear(soc, T, self.ocv_map)
+
+    def r0(self, soc: float, T: float) -> float:
+        return self.bilinear(soc, T, self.r0_map)
+
+    def step(self, I: float, dt: float, T: float) -> Tuple[float, float, float]:
+        ocv = self.ocv(self.soc, T)
+        r0 = self.r0(self.soc, T)
+        V = ocv - I * r0
+        # SoC update
+        self.soc = float(np.clip(self.soc - (I*dt)/(self.Qn_Ah*3600), 0.0, 1.0))
+        # power loss
+        P_loss = I**2 * r0
+        return V, self.soc, P_loss
+
+# =============================
+# 🔹 Termal Model
+# =============================
+@dataclass
+class BatteryThermal:
+    C_th: float   # [J/K]
+    R_th: float   # [K/W]
+    T: float      # current cell temperature [°C]
+
+    def step(self, P_loss: float, dt: float, T_amb: float) -> float:
+        dTdt = (P_loss - (self.T - T_amb)/self.R_th) / self.C_th
+        self.T += dTdt * dt
+        return self.T
+
+# =============================
+# 🔹 Çevresel Güç Limiti Fonksiyonu
+# =============================
+def compute_power_limits(soc: float, T_cell: float, V_nom: float, params: Dict) -> Tuple[float, float]:
+    V_min, V_max = params["V_min"], params["V_max"]
+    T_min, T_max = params["T_min"], params["T_max"]
+    I_max_chg, I_max_dis = params["I_max_chg"], params["I_max_dis"]
+
+    # Sıcaklık sınırları
+    if T_cell < T_min or T_cell > T_max:
+        return 0.0, 0.0
+
+    # Düşük sıcaklıkta şarj limiti lineer düşüş
+    if T_cell < 25:
+        I_chg = I_max_chg * (T_cell - T_min)/(25 - T_min)
+        I_chg = max(0.0, I_chg)
+    else:
+        I_chg = I_max_chg
+    I_dis = I_max_dis
+
+    # SOC limitleri
+    if soc <= 0.05:
+        I_dis = 0.0
+    if soc >= 0.95:
+        I_chg = 0.0
+
+    P_chg = V_nom * I_chg
+    P_dis = V_nom * I_dis
+    return P_chg, P_dis
+# =============================
+# 🔹 Simülasyon Fonksiyonu
+# =============================
+def run_simulation(params: Dict[str, Any], current_profile: List[float], dt: float, T_amb: float, soc0: float, T0: float):
+
+    ecm = BatteryECM(Qn_Ah=params["meta"]["nominal_capacity_Ah"], soc=soc0, params=params)
+    thermal = BatteryThermal(C_th=1000.0, R_th=0.5, T=T0)
+    times, volts, socs, temps, r0s = [], [], [], [], []
+
+    t = 0.0
+    for I in current_profile:
+        V, soc, P_loss = ecm.step(I, dt, thermal.T)
+        T = thermal.step(P_loss, dt, T_amb)
+        t += dt
+        times.append(t)
+        volts.append(V)
+        socs.append(soc)
+        temps.append(T)
+        r0s.append(ecm.r0(soc, T))
+
+    return times, volts, socs, temps, r0s, ecm
+
+# =============================
+# 🔹 Test Senaryosu
+# =============================
+if __name__ == "__main__":
+    params = {
+        "meta": {"nominal_capacity_Ah": 3.0},
+        "grid": {
+            "soc": [0.0, 0.5, 1.0],
+            "temp_C": [0.0, 20.0, 40.0]
+        },
+        "maps": {
+            "ocv_V": [[3.0, 3.6, 4.2],
+                      [3.0, 3.6, 4.2],
+                      [3.0, 3.6, 4.2]],
+            "r0_Ohm": [[0.10, 0.08, 0.06],
+                       [0.08, 0.06, 0.05],
+                       [0.07, 0.05, 0.04]]
+        }
+    }
+
+    # 600 saniye boyunca 2A sabit deşarj
+    
+
+    T_amb = 20.0
+    T0 = 25.0
+    dt = 1.0
+    sim_time = 600
+    current_profile = [2.0]*sim_time
+    soc0 = 1.0
+
+    
+
+    times, volts, socs, temps, r0s, ecm = run_simulation(params, current_profile, dt, T_amb, soc0, T0)
+
+    # =============================
+    # 🔹 Grafikler
+    # =============================
+    plt.figure(figsize=(12,8))
+
+    # Gerilim
+    plt.subplot(4,1,1)
+    plt.plot(times, volts)
+    plt.ylabel("Voltage [V]")
+
+    # SoC
+    plt.subplot(4,1,2)
+    plt.plot(times, socs)
+    plt.ylabel("SoC")
+
+    # Sıcaklık
+    plt.subplot(4,1,3)
+    plt.plot(times, temps, label="Cell T")
+    plt.axhline(T_amb, color="blue", linestyle="--", label="Ambient")
+    plt.ylabel("Temperature [°C]")
+    plt.legend()
+
+    # R0 değişimi
+    plt.subplot(4,1,4)
+    plt.plot(times, r0s)
+    plt.ylabel("R0 [Ω]")
+    plt.xlabel("Time [s]")
+
+    plt.tight_layout()
+    plt.show()
+
+    # =============================
+    # 🔹 Ekstra Analizler
+    # =============================
+    # 1. OCV(T) eğrisi -> SoC = 0.5 için
+    soc_ref = 0.5
+    temps_range = np.linspace(0, 40, 50)
+    ocv_curve = [ecm.ocv(soc_ref, T) for T in temps_range]
+
+    plt.figure()
+    plt.plot(temps_range, ocv_curve, marker="o")
+    plt.title(f"OCV vs Temperature @ SoC={soc_ref*100:.0f}%")
+    plt.xlabel("Temperature [°C]")
+    plt.ylabel("OCV [V]")
+    plt.grid(True)
+    plt.show()
+
+    # 2. R0(T) eğrisi -> SoC = 0.5 için
+    r0_curve = [ecm.r0(soc_ref, T) for T in temps_range]
+
+    plt.figure()
+    plt.plot(temps_range, r0_curve, marker="s", color="red")
+    plt.title(f"R0 vs Temperature @ SoC={soc_ref*100:.0f}%")
+    plt.xlabel("Temperature [°C]")
+    plt.ylabel("R0 [Ω]")
+    plt.grid(True)
+    plt.show()
+from mpl_toolkits.mplot3d import Axes3D
+
+# SoC ve sıcaklık aralıkları
+soc_range = np.linspace(0, 1, 21)          # 0..1 arası 21 adım
+temp_range = np.linspace(-10, 45, 12)      # -10..45°C arası 12 adım
+
+V_nom = 3.7
+power_params = {"V_min":2.5, "V_max":4.2, "T_min":0, "T_max":45, "I_max_chg":50, "I_max_dis":100}
+
+P_chg_matrix = np.zeros((len(temp_range), len(soc_range)))
+P_dis_matrix = np.zeros((len(temp_range), len(soc_range)))
+
+for i, T in enumerate(temp_range):
+    for j, soc in enumerate(soc_range):
+        P_chg, P_dis = compute_power_limits(soc, T, V_nom, power_params)
+        P_chg_matrix[i, j] = P_chg
+        P_dis_matrix[i, j] = P_dis
+
+# 3D Grafik
+fig = plt.figure(figsize=(12,5))
+
+# Şarj
+ax1 = fig.add_subplot(121, projection='3d')
+S, T = np.meshgrid(soc_range, temp_range)
+ax1.plot_surface(S, T, P_chg_matrix, cmap='viridis')
+ax1.set_title("Charge Power Limit")
+ax1.set_xlabel("SoC")
+ax1.set_ylabel("Temperature [°C]")
+ax1.set_zlabel("Power [W]")
+
+# Deşarj
+ax2 = fig.add_subplot(122, projection='3d')
+ax2.plot_surface(S, T, P_dis_matrix, cmap='plasma')
+ax2.set_title("Discharge Power Limit")
+ax2.set_xlabel("SoC")
+ax2.set_ylabel("Temperature [°C]")
+ax2.set_zlabel("Power [W]")
+
+plt.tight_layout()
+plt.show()
+
+def scenario_tests(params, current_profile, dt=1.0, soc0=1.0, V_nom=3.7, power_params=None):
+    if power_params is None:
+        power_params = {"V_min":2.5, "V_max":4.2, "T_min":0, "T_max":45, "I_max_chg":50, "I_max_dis":100}
+
+    scenario_temps = [0.0, 25.0, 40.0]
+    scenario_labels = ["Cold (0°C)", "Normal (25°C)", "Hot (40°C)"]
+    capacities = [1.0, 0.8]  # %100 ve %80
+    results = {}
+    base_nom = params["meta"]["nominal_capacity_Ah"]
+
+    
+    for cap in capacities:
+        for T0, label in zip(scenario_temps, scenario_labels):
+           
+            ecm_params = deepcopy(params)
+            ecm_params["meta"]["nominal_capacity_Ah"] = base_nom * cap
+
+            times, volts, socs, temps,r0s, ecm = run_simulation(ecm_params, current_profile, dt, T_amb=T0, soc0=soc0, T0=T0)
+            P_chg_list = []
+            P_dis_list  = []
+            for soc, T in zip(socs, temps):
+                P_chg, P_dis = compute_power_limits(soc, T, V_nom, power_params)
+                P_chg_list.append(P_chg)
+                P_dis_list.append(P_dis)
+
+
+            key = f"{label} | {int(cap*100)}% Capacity"
+            results[key] = {
+                "times": times,
+                "volts": volts,
+                "socs": socs,
+                "temps": temps,
+                "r0s": r0s,
+                "P_chg": P_chg_list,
+                "P_dis": P_dis_list
+            }
+    return results 
+
+
+# =============================
+# 🔹 Gün 5 – Sıcaklık Senaryo Testleri
+# =============================
+scenario_temps = [0.0, 25.0, 40.0]  
+scenario_labels = ["Cold (0°C)", "Normal (25°C)", "Hot (40°C)"]
+dt = 1.0
+sim_time = 600  
+current_profile = [2.0]*sim_time
+soc0 = 1.0
+
+# Sonuçları depolamak için
+results = scenario_tests(params, current_profile, dt, soc0)
+
+
+V_nom = 3.7
+power_params = {"V_min":2.5, "V_max":4.2, "T_min":0, "T_max":45, "I_max_chg":50, "I_max_dis":100}
+
+
+for T0, label in zip(scenario_temps, scenario_labels):
+    times, volts, socs, temps, r0s, ecm = run_simulation(params, current_profile, dt, T_amb=T0, soc0=soc0, T0=T0)
+    
+    # Maksimum güç limitleri senaryo boyunca
+    P_chg_list, P_dis_list = [], []
+    for soc, T in zip(socs, temps):
+        P_chg, P_dis = compute_power_limits(soc, T, V_nom, power_params)
+        P_chg_list.append(P_chg)
+        P_dis_list.append(P_dis)
+    
+    results[label] = {
+        "times": times,
+        "volts": volts,
+        "socs": socs,
+        "temps": temps,
+        "P_chg": P_chg_list,
+        "P_dis": P_dis_list
+    }
+
+# =============================
+# 🔹 Karşılaştırmalı Grafikler
+# =============================
+plt.figure(figsize=(12,6))
+for key in results:
+        plt.plot(results[key]["times"], results[key]["socs"], label=key)
+plt.xlabel("Time [s]")
+plt.ylabel("SoC")
+plt.title("Scenario SoC Comparison (Normal vs Aged Battery)")
+plt.legend()
+plt.grid(True)
+plt.show()
+
+plt.figure(figsize=(12,9))
+# SoC
+plt.subplot(3,1,1)
+for key in results:
+    plt.plot(results[key]["times"], results[key]["socs"], label=key)
+plt.ylabel("SoC")
+plt.title("SoC vs Time")
+plt.legend()
+
+# Sıcaklık
+plt.subplot(3,1,2)
+for key in results:
+    plt.plot(results[key]["times"], results[key]["temps"], label=key)
+plt.ylabel("Cell Temperature [°C]")
+plt.title("Cell Temperature vs Time")
+plt.legend(ncol=2,fontsize='small')
+
+plt.subplot(3,1,3)
+for key in results:
+    if "P_dis" in results[key]:
+        plt.plot(results[key]["times"], results[key]["P_dis"], label=key)
+plt.ylabel("Max Discharge Power [W]")
+plt.xlabel("Time [s]")
+plt.title("Maximum Discharge Power vs Time")
+plt.legend(ncol=2, fontsize="small")
+
+plt.tight_layout()
+plt.show()
+
+# =============================
+# 🔹 Karşılaştırma Tablosu
+# =============================
+print("Scenario Comparison Table:")
+print("{:<35} {:<12} {:<15}".format("Scenario", "Final SoC", "Max P_dis [W]"))
+for key, data in results.items():
+    final_soc = data["socs"][-1] if len(data["socs"])>0 else float("nan")
+    max_P_dis = max(data["P_dis"]) if "P_dis" in data else 0.0
+    print(f"{key:<35} {final_soc:<12.3f} {max_P_dis:<15.2f}")
+
+
+# =============================
+# 🔹 Menzil Simülasyonu / Range Simulation
+# =============================
+def run_range_simulation(params, speed_kmh=50.0, T_amb=25.0, soc0=1.0, T0=25.0, dt=1.0):
+    # Araç parametreleri 
+    mass = 1500       # kg
+    Cr = 0.015        # yuvarlanma direnci
+    rho = 1.225       # kg/m3 (hava yoğunluğu)
+    Cd = 0.29         # sürtünme katsayısı
+    A  = 2.2          # m2 (frontal alan)
+
+    v = speed_kmh / 3.6  # m/s
+
+    # Güç ihtiyacı
+    P_roll = mass * 9.81 * Cr * v # yuvarlanma direnci gücü
+    P_aero = 0.5 * rho * Cd * A * v**3 # aerodinamik direnç gücü
+    P_const = 1000  # sabit güç tüketimi (örneğin klima, ışıklar)
+    P_vehicle = P_roll + P_aero + P_const
+
+    print(f"Vehicle power demand @ {speed_kmh} km/h: {P_vehicle:.1f} W")
+
+    # Batarya modeli
+    ecm = BatteryECM(Qn_Ah=params["meta"]["nominal_capacity_Ah"], soc=soc0, params=params)
+    thermal = BatteryThermal(C_th=1000.0, R_th=0.5, T=T0)
+
+    times, socs, ranges = [], [], []
+    t, distance_km = 0.0, 0.0
+
+    while ecm.soc > 0.05:  # SoC > %5 olduğu sürece simülasyon
+        # Akım hesabı
+        V = ecm.ocv(ecm.soc, thermal.T)
+        I = P_vehicle / V
+
+        # Batarya adımı
+        V, soc, P_loss = ecm.step(I, dt, thermal.T)
+        T = thermal.step(P_loss, dt, T_amb)
+
+        # Zaman & menzil
+        t += dt
+        distance_km += (v * dt) / 1000.0
+
+        times.append(t)
+        socs.append(soc)
+        ranges.append(distance_km)
+
+    # Grafikler
+    plt.figure(figsize=(10,6))
+    plt.subplot(2,1,1)
+    plt.plot(times, socs)
+    plt.ylabel("SoC")
+    plt.grid(True)
+
+    plt.subplot(2,1,2)
+    plt.plot(times, ranges)
+    plt.xlabel("Time [s]")
+    plt.ylabel("Distance [km]")
+    plt.grid(True)
+
+    plt.tight_layout()
+    plt.show()
+
+    print(f"Estimated range @ {speed_kmh} km/h = {distance_km:.1f} km")
+
+    return distance_km, times, socs, ranges
+
+   
+
+def run_drive_cycle(params, cycle_profile, dt=1.0, T0=25.0):
+   
+    ecm = BatteryECM(
+        Qn_Ah=params["meta"]["nominal_capacity_Ah"],  
+        soc=1.0,
+        params=params
+    )
+
+    thermal = BatteryThermal(
+        C_th=1000.0,
+        R_th=0.5,
+        T=T0
+    )
+
+    times = []
+    socs = []
+    ranges = []
+    v_terms = []
+    t_cells = []
+    distance_km = 0.0
+
+    
+    for t, v_kmh in enumerate(cycle_profile):
+        v_mps = v_kmh / 3.6
+
+        mass = params.get("mass_kg", 1500.0)
+        Cr   = params.get("Cr", 0.015)
+        rho  = params.get("rho_air", 1.225)
+        CdA  = params.get("CdA", 0.6)   
+        g    = 9.81
+
+        P_roll = mass * g * Cr * v_mps
+        P_aero = 0.5 * rho * CdA * (v_mps**3)
+        P_const = params.get("P_const_W", 800.0)
+        P_dem = P_roll + P_aero + P_const  
+
+        
+        V = ecm.ocv(ecm.soc, thermal.T)
+        I = P_dem / V if V > 1e-6 else 0.0
+
+        
+        Vt, soc, P_loss = ecm.step(I, dt, thermal.T)
+        T_cell = thermal.step(P_loss, dt, T0)
+
+        
+        times.append(t * dt)
+        socs.append(soc)
+        v_terms.append(Vt)
+        t_cells.append(T_cell)
+        ranges.append(distance_km)
+
+        
+        distance_km += v_mps * dt / 1000.0
+
+        # SOC %5 altına düşerse dur
+        if ecm.soc <= 0.05:
+            break
+
+    return distance_km, times, socs, ranges, v_terms, t_cells
+
+# =============================
+# 🔹 WLTP / NEDC CSV Yükleyici
+# =============================
+def load_drive_cycle(csv_path: str) -> List[float]:
+   
+    speeds = []
+    try:
+        with open(csv_path, "r", newline="") as f:
+            reader = csv.reader(f)
+            rows = list(reader)
+
+        # Başlık atla (eğer metin içeriyorsa)
+        start_idx = 0
+        if rows and any(s.isalpha() for s in "".join(rows[0])):
+            start_idx = 1
+
+        for r in rows[start_idx:]:
+            if not r:
+                continue
+            if len(r) == 1:
+                # tek sütun: v_kmh
+                speeds.append(float(r[0]))
+            else:
+                # iki sütun varsay: t_s, v_kmh
+                speeds.append(float(r[1]))
+        if len(speeds) == 0:
+            raise ValueError('')
+
+    except Exception:
+        # Basit, kısa sentetik profil (hızlı test için)
+        speeds = [0]*10 + [20]*20 + [50]*30 + [80]*40 + [100]*20 + [50]*10 + [0]*10
+    return speeds
+
+def validate_simulation(sim_distances: Dict[str,float], ref_distances: Dict[str,float]):
+    
+    rmse_dict = {}
+    perc_err_dict = {}
+    for k in sim_distances:
+        sim = sim_distances[k]
+        ref = ref_distances.get(k, sim)
+        rmse = np.sqrt((sim - ref)**2)
+        perc_err = 100*(sim - ref)/ref if ref>0 else 0.0
+        rmse_dict[k] = rmse
+        perc_err_dict[k] = perc_err
+    return rmse_dict, perc_err_dict
+# =============================
+# 🔹 Görselleştirme Yardımcıları
+# =============================
+def ensure_fig_dir(path="figures"):
+    os.makedirs(path, exist_ok=True)
+    return path
+
+def plot_time_series(times, soc, v_term, t_cell, title, outfile=None):
+    plt.figure(figsize=(12,9))
+
+    # SOC
+    plt.subplot(3,1,1)
+    plt.plot(times, soc)
+    plt.ylabel("SoC [-]")
+    plt.title(title)
+    plt.grid(True)
+
+    # V_terminal
+    plt.subplot(3,1,2)
+    plt.plot(times, v_term)
+    plt.ylabel("V_terminal [V]")
+    plt.grid(True)
+
+    # T_cell
+    plt.subplot(3,1,3)
+    plt.plot(times, t_cell)
+    plt.ylabel("T_cell [°C]")
+    plt.xlabel("Time [s]")
+    plt.grid(True)
+
+    plt.tight_layout()
+    if outfile:
+        plt.savefig(outfile, dpi=150)
+    plt.show()
+
+def plot_range_bar(d_results: Dict[str, float], title="Range Comparison", outfile=None):
+    names = list(d_results.keys())
+    vals  = [d_results[k] for k in names]
+
+    plt.figure(figsize=(7,5))
+    plt.bar(names, vals)
+    plt.ylabel("Distance [km]")
+    plt.title(title)
+    plt.grid(axis="y")
+    if outfile:
+        plt.savefig(outfile, dpi=150)
+    plt.show()
+
+# =============================
+# 🔹 Notebook API
+# =============================
+def simulate_range(cycle_name: str,
+                   params: Dict[str, Any],
+                   dt: float = 1.0,
+                   T0: float = 25.0,
+                   data_dir: str = ".") -> Dict[str, Any]:
+    """
+    cycle_name: "WLTP" ya da "NEDC"
+    Dönüş:
+      dict(distance_km, times, soc, v_term, t_cell)
+    """
+    fname = "wltp.csv" if cycle_name.upper()=="WLTP" else "nedc.csv"
+    csv_path = os.path.join(data_dir, fname)
+
+    profile = load_drive_cycle(csv_path)
+    dist, times, socs, ranges, v_terms, t_cells = run_drive_cycle(params, profile, dt, T0)
+    return {
+        "distance_km": dist,
+        "times": times,
+        "soc": socs,
+        "v_term": v_terms,
+        "t_cell": t_cells
+    }
+
+
+# =============================
+# 🔹 Test
+# =============================
+if __name__=="__main__":
+    params = {
+        "meta": {"nominal_capacity_Ah": 50.0},
+        "grid": {"soc":[0.0,0.5,1.0], "temp_C":[0.0,25.0,40.0]},
+        "maps":{"ocv_V":[[3.0,3.6,4.2],[3.0,3.6,4.2],[3.0,3.6,4.2]],
+                "r0_Ohm":[[0.05,0.03,0.02],[0.04,0.025,0.015],[0.03,0.02,0.01]]}
+    }
+
+    dt = 1.0; T0 = 25.0
+    wltp_profile = [0]*10+[20]*20+[50]*30+[80]*40+[100]*20+[50]*10+[0]*10
+    nedc_profile = [0]*10+[30]*20+[70]*30+[50]*20+[0]*10
+
+    dist_wltp, times_wltp, socs_wltp, ranges_wltp, volts_wltp, temps_wltp = run_drive_cycle(params, wltp_profile, dt, T0)
+    dist_nedc, times_nedc, socs_nedc, ranges_nedc, volts_nedc, temps_nedc = run_drive_cycle(params, nedc_profile, dt, T0)
+
+    fig_dir = ensure_fig_dir("figures")
+
+    plot_time_series(times_wltp, socs_wltp, volts_wltp, temps_wltp, "WLTP Drive Cycle", outfile=os.path.join(fig_dir,"wltp_timeseries.png"))
+    plot_time_series(times_nedc, socs_nedc, volts_nedc, temps_nedc, "NEDC Drive Cycle", outfile=os.path.join(fig_dir,"nedc_timeseries.png"))
+
+    # Range karşılaştırması bar chart
+    range_results = {"WLTP": ranges_wltp[-1], "NEDC": ranges_nedc[-1]}
+    plot_range_bar(range_results, "Drive Cycle Range Comparison", outfile=os.path.join(fig_dir,"range_comparison.png"))
+
+
+      # Grafik
+    plt.figure(figsize=(12,8))
+    plt.subplot(3,1,1)
+    plt.plot(times_wltp, socs_wltp,label="WLTP"); plt.plot(times_nedc, socs_nedc,label="NEDC"); plt.ylabel("SoC [-]"); plt.legend(); plt.grid(True)
+    plt.subplot(3,1,2)
+    plt.plot(times_wltp, volts_wltp,label="WLTP"); plt.plot(times_nedc, volts_nedc,label="NEDC"); plt.ylabel("V_terminal [V]"); plt.legend(); plt.grid(True)
+    plt.subplot(3,1,3)
+    plt.plot(times_wltp, temps_wltp,label="WLTP"); plt.plot(times_nedc, temps_nedc,label="NEDC"); plt.ylabel("T_cell [°C]"); plt.xlabel("Time [s]"); plt.legend(); plt.grid(True)
+    plt.tight_layout()
+    plt.savefig(os.path.join(fig_dir,"summary_timeseries.png"), dpi=150)
+    plt.show()
+
+    # Tablo
+print("Drive Cycle Range Results:")
+print("{:<10} {:<10} {:<10}".format("Cycle", "Final SoC", "Distance [km]"))
+print(f"{'WLTP':<10} {socs_wltp[-1]:<10.3f} {ranges_wltp[-1]:<10.2f}")
+print(f"{'NEDC':<10} {socs_nedc[-1]:<10.3f} {ranges_nedc[-1]:<10.2f}")
